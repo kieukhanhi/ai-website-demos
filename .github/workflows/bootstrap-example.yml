@@ -1,0 +1,121 @@
+name: Bootstrap synthetic demo
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bootstrap-example.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  build-example:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kieukhanhi/ai-website-factory
+          ref: 25d9dc3ffa41f078a400e8ee0987273e6be13765
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - run: npm run build -- --client _example --variant a --base /ai-website-demos/_example/a/
+      - name: Validate static output and create release marker
+        run: |
+          cat > scripts/bootstrap-release.ts <<'TS'
+          import {writeFile} from 'node:fs/promises';
+          import {collectBuild,revision,sha256} from '../packages/deployer/github-pages/build';
+          import {pagesConfig} from '../packages/deployer/github-pages/config';
+          const dir='clients/_example/builds/a';
+          const files=await collectBuild(dir,'/ai-website-demos/_example/a/',pagesConfig());
+          const rev=revision(files);
+          const marker={schemaVersion:'1.0',revision:rev,expiresAt:new Date(Date.now()+30*86400000).toISOString(),client:'_example',variant:'a'};
+          await writeFile(dir+'/factory-release.json',JSON.stringify(marker,null,2)+'\n');
+          console.log('Revision: '+rev);
+          console.log('Homepage SHA256: '+sha256(files.get('index.html')!));
+          TS
+          npx --no-install tsx scripts/bootstrap-release.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-example
+          path: clients/_example/builds/a/
+          if-no-files-found: error
+  prepare:
+    needs: build-example
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-example
+          path: ${{ runner.temp }}/synthetic-example
+      - name: Add only the reserved synthetic example
+        run: |
+          if [ -e site/_example/a ]; then
+            echo "Sample already exists; refusing overwrite"
+            exit 1
+          fi
+          mkdir -p site/_example/a
+          cp -a "$RUNNER_TEMP/synthetic-example/." site/_example/a/
+          test -f site/_example/a/index.html
+          test -f site/_example/a/factory-release.json
+          git add -- site/_example/a
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish synthetic Astro example"
+          git push origin HEAD:main
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  publish:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish static artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-example
+          path: expected
+      - name: Verify public HTTPS marker, homepage and assets
+        run: |
+          set -euo pipefail
+          base=https://kieukhanhi.github.io/ai-website-demos/_example/a/
+          for attempt in $(seq 1 20); do
+            if curl -fsS --max-time 8 "$base?verify=$(date +%s)" -o actual.html && cmp -s expected/index.html actual.html && curl -fsS --max-time 8 "${base}factory-release.json?verify=$(date +%s)" -o actual.json && cmp -s expected/factory-release.json actual.json; then
+              grep -qi noindex actual.html
+              for asset in expected/images/* expected/_astro/*; do
+                [ -f "$asset" ] || continue
+                curl -fsS --max-time 10 "${base}${asset#expected/}" -o actual-asset
+                cmp "$asset" actual-asset
+              done
+              echo "Verified: $base"
+              cat actual.json
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Public revision not verified"
+          exit 1
